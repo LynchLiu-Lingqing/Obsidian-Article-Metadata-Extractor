@@ -1,6 +1,6 @@
 {
     "name": "obsidian-pdf-metadata",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "description": "Obsidian plugin for automatic PDF metadata extraction and CSL-JSON generation",
     "private": false,
     "main": "main.js",
