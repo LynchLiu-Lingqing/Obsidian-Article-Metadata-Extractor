@@ -1,0 +1,9 @@
+{
+  "id": "pdf-metadata-extractor",
+  "name": "PDF Metadata Extractor",
+  "version": "1.0.0",
+  "minAppVersion": "0.15.0",
+  "description": "PDF 元数据提取与 CSL-JSON 生成",
+  "author": "qingqing",
+  "isDesktopOnly": true
+}
