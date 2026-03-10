@@ -167,3 +167,61 @@ describe('DeepSeekOcrExtractor 模型回退', () => {
     ).toBe(true);
   });
 });
+
+describe('DeepSeekOcrExtractor 调试文件写入策略', () => {
+  test('非 debug 级别不应写入 llm-temp 调试文件', async () => {
+    const extractor = createExtractor({
+      logLevel: 'info'
+    }) as any;
+    extractor.requestStructuredExtraction = jest.fn().mockResolvedValue(JSON.stringify({
+      doc_id: 'doc-info',
+      language_hint: 'zh',
+      title: 'Info Level Title',
+      first_author: '王明'
+    }));
+
+    const writeJsonSpy = jest.spyOn(extractor.tempManager, 'writeJson');
+    const writeDataUrlSpy = jest.spyOn(extractor.tempManager, 'writeDataUrl');
+
+    const pdf = await PDFDocument.create();
+    pdf.addPage([400, 400]);
+    const bytes = await pdf.save();
+    const file = new File([bytes], 'info.pdf', {
+      type: 'application/pdf',
+      lastModified: Date.now()
+    });
+
+    await extractor.extract(file, 'attachments/info.pdf');
+
+    expect(writeJsonSpy).not.toHaveBeenCalled();
+    expect(writeDataUrlSpy).not.toHaveBeenCalled();
+  });
+
+  test('debug 级别应写入 llm-temp 调试文件', async () => {
+    const extractor = createExtractor({
+      logLevel: 'debug'
+    }) as any;
+    extractor.requestStructuredExtraction = jest.fn().mockResolvedValue(JSON.stringify({
+      doc_id: 'doc-debug',
+      language_hint: 'zh',
+      title: 'Debug Level Title',
+      first_author: '王明'
+    }));
+
+    const writeJsonSpy = jest.spyOn(extractor.tempManager, 'writeJson');
+    const writeDataUrlSpy = jest.spyOn(extractor.tempManager, 'writeDataUrl');
+
+    const pdf = await PDFDocument.create();
+    pdf.addPage([400, 400]);
+    const bytes = await pdf.save();
+    const file = new File([bytes], 'debug.pdf', {
+      type: 'application/pdf',
+      lastModified: Date.now()
+    });
+
+    await extractor.extract(file, 'attachments/debug.pdf');
+
+    expect(writeJsonSpy).toHaveBeenCalled();
+    expect(writeDataUrlSpy).toHaveBeenCalled();
+  });
+});

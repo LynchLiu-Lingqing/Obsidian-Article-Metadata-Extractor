@@ -282,7 +282,6 @@ export class QueueManager {
   private async handleDuplicateTask(incomingPath: string, existingTask: ProcessingTask): Promise<'skip' | 'reprocess'> {
     // 正在进行中的任务不允许重复排队，避免并发覆盖
     if (existingTask.status === 'pending' || existingTask.status === 'processing') {
-      NotificationUtils.showInfo(t('queue_duplicate_skipped'));
       return 'skip';
     }
 
@@ -292,6 +291,11 @@ export class QueueManager {
       } catch (error) {
         console.warn('重复任务回调失败，默认跳过:', error);
       }
+    }
+
+    // 已完成任务默认跳过，避免插件重启或目录重扫时重复识别同一 PDF。
+    if (existingTask.status === 'completed') {
+      return 'skip';
     }
 
     NotificationUtils.showInfo(t('queue_duplicate_reprocessed', {

@@ -6006,7 +6006,6 @@ var QueueManager = class {
   handleDuplicateTask(incomingPath, existingTask) {
     return __async(this, null, function* () {
       if (existingTask.status === "pending" || existingTask.status === "processing") {
-        NotificationUtils.showInfo(t("queue_duplicate_skipped"));
         return "skip";
       }
       if (this.onDuplicateTask) {
@@ -6015,6 +6014,9 @@ var QueueManager = class {
         } catch (error2) {
           console.warn("\u91CD\u590D\u4EFB\u52A1\u56DE\u8C03\u5931\u8D25\uFF0C\u9ED8\u8BA4\u8DF3\u8FC7:", error2);
         }
+      }
+      if (existingTask.status === "completed") {
+        return "skip";
       }
       NotificationUtils.showInfo(t("queue_duplicate_reprocessed", {
         name: incomingPath.split("/").pop() || incomingPath
@@ -27147,7 +27149,9 @@ var DeepSeekOcrExtractor = class {
       if (!this.settings.deepseekOcrApiKey.trim()) {
         throw new Error("[extractor] DeepSeek-OCR API Key \u672A\u914D\u7F6E");
       }
-      yield this.tempManager.cleanupExpired();
+      if (this.shouldPersistTempArtifacts()) {
+        yield this.tempManager.cleanupExpired();
+      }
       const fileBuffer = yield this.readFileAsArrayBuffer(file);
       const fileMeta = yield this.buildFileMeta(file, filePath);
       const runId = fileMeta.hash.slice(0, 12);
@@ -27172,20 +27176,24 @@ var DeepSeekOcrExtractor = class {
             parsedShape: this.getDebugShape(sanitizedPayload),
             model
           });
-          yield this.tempManager.writeJson(`${fileMeta.hash}-raw.json`, {
-            file: fileMeta.path,
-            model,
-            content: rawContent
-          });
+          if (this.shouldPersistTempArtifacts()) {
+            yield this.tempManager.writeJson(`${fileMeta.hash}-raw.json`, {
+              file: fileMeta.path,
+              model,
+              content: rawContent
+            });
+          }
           if (!validation.ok || !validation.value) {
             throw new StructuredExtractionDeclinedError(
               `[extractor] ${model} JSON \u6821\u9A8C\u5931\u8D25: ${validation.errors.join("; ")}; parsed_shape=${this.describeValueShape(parsedPayload)}; raw_preview=${this.getDebugPreview(rawContent)}`
             );
           }
-          yield this.tempManager.writeJson(`${fileMeta.hash}-validated.json`, {
-            model,
-            extraction: validation.value
-          });
+          if (this.shouldPersistTempArtifacts()) {
+            yield this.tempManager.writeJson(`${fileMeta.hash}-validated.json`, {
+              model,
+              extraction: validation.value
+            });
+          }
           return validation.value;
         } catch (error2) {
           const message = error2 instanceof Error ? error2.message : String(error2);
@@ -27223,12 +27231,18 @@ var DeepSeekOcrExtractor = class {
   }
   persistFirstPagePdf(docHash, firstPagePdfUrl) {
     return __async(this, null, function* () {
+      if (!this.shouldPersistTempArtifacts()) {
+        return;
+      }
       try {
         yield this.tempManager.writeDataUrl(`${docHash}-page1.pdf`, firstPagePdfUrl);
       } catch (error2) {
         console.warn("[extractor] \u5199\u5165 DeepSeek-OCR \u9996\u9875 PDF \u8C03\u8BD5\u6587\u4EF6\u5931\u8D25:", error2);
       }
     });
+  }
+  shouldPersistTempArtifacts() {
+    return this.settings.logLevel === "debug";
   }
   extractFirstPagePdfDataUrl(arrayBuffer) {
     return __async(this, null, function* () {
@@ -29402,6 +29416,23 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
           throw new Error("\u82F1\u6587\u68C0\u7D22\u94FE\u8DEF\u672A\u521D\u59CB\u5316");
         }
         return this.englishPipeline.search(evidence);
+      }
+      if (evidence.languageHint === "mixed") {
+        if (!this.chinesePipeline) {
+          throw new Error("\u4E2D\u6587\u68C0\u7D22\u94FE\u8DEF\u672A\u521D\u59CB\u5316");
+        }
+        if (!this.englishPipeline) {
+          throw new Error("\u82F1\u6587\u68C0\u7D22\u94FE\u8DEF\u672A\u521D\u59CB\u5316");
+        }
+        const chineseCandidates = yield this.chinesePipeline.search(__spreadProps(__spreadValues({}, evidence), {
+          languageHint: "zh"
+        }));
+        if (chineseCandidates.length > 0) {
+          return chineseCandidates;
+        }
+        return this.englishPipeline.search(__spreadProps(__spreadValues({}, evidence), {
+          languageHint: "en"
+        }));
       }
       throw new Error(`OCR \u65E0\u6CD5\u7ED9\u51FA\u53EF\u6267\u884C\u7684\u8BED\u8A00\u5224\u5B9A: ${evidence.languageHint || "unknown"}`);
     });

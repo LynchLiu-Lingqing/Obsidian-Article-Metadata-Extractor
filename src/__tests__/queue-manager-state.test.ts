@@ -74,7 +74,7 @@ describe('QueueManager 状态持久化', () => {
     expect(typeof exported.pending[0].addedAt).toBe('string');
   });
 
-  test('已完成的重复任务在无确认回调时应默认重检', async () => {
+  test('已完成的重复任务在无确认回调时应默认跳过，避免重启后重复识别', async () => {
     const manager = new QueueManager(mockApp as any, 2, 1.5);
     const decision = await (manager as any).handleDuplicateTask('attachments/dup.pdf', {
       id: 'done-1',
@@ -85,6 +85,24 @@ describe('QueueManager 状态持久化', () => {
       retryCount: 0
     });
 
-    expect(decision).toBe('reprocess');
+    expect(decision).toBe('skip');
+  });
+
+  test('默认跳过重复任务时不应弹出提示', async () => {
+    const manager = new QueueManager(mockApp as any, 2, 1.5);
+    const showInfoSpy = jest.spyOn(require('../utils/file-utils').NotificationUtils, 'showInfo');
+
+    const decision = await (manager as any).handleDuplicateTask('attachments/dup.pdf', {
+      id: 'done-2',
+      pdfPath: 'attachments/dup.pdf',
+      pdfHash: 'hash-dup-2',
+      addedAt: new Date('2026-02-10T00:00:00.000Z'),
+      status: 'completed',
+      retryCount: 0
+    });
+
+    expect(decision).toBe('skip');
+    expect(showInfoSpy).not.toHaveBeenCalled();
+    showInfoSpy.mockRestore();
   });
 });

@@ -288,6 +288,28 @@ export default class PdfMetadataPlugin extends Plugin {
       return this.englishPipeline.search(evidence);
     }
 
+    if (evidence.languageHint === 'mixed') {
+      if (!this.chinesePipeline) {
+        throw new Error('中文检索链路未初始化');
+      }
+      if (!this.englishPipeline) {
+        throw new Error('英文检索链路未初始化');
+      }
+
+      const chineseCandidates = await this.chinesePipeline.search({
+        ...evidence,
+        languageHint: 'zh'
+      });
+      if (chineseCandidates.length > 0) {
+        return chineseCandidates;
+      }
+
+      return this.englishPipeline.search({
+        ...evidence,
+        languageHint: 'en'
+      });
+    }
+
     throw new Error(`OCR 无法给出可执行的语言判定: ${evidence.languageHint || 'unknown'}`);
   }
 

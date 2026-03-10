@@ -98,7 +98,9 @@ export class DeepSeekOcrExtractor {
       throw new Error('[extractor] DeepSeek-OCR API Key 未配置');
     }
 
-    await this.tempManager.cleanupExpired();
+    if (this.shouldPersistTempArtifacts()) {
+      await this.tempManager.cleanupExpired();
+    }
 
     const fileBuffer = await this.readFileAsArrayBuffer(file);
     const fileMeta = await this.buildFileMeta(file, filePath);
@@ -130,11 +132,13 @@ export class DeepSeekOcrExtractor {
         });
         // #endregion
 
-        await this.tempManager.writeJson(`${fileMeta.hash}-raw.json`, {
-          file: fileMeta.path,
-          model,
-          content: rawContent
-        });
+        if (this.shouldPersistTempArtifacts()) {
+          await this.tempManager.writeJson(`${fileMeta.hash}-raw.json`, {
+            file: fileMeta.path,
+            model,
+            content: rawContent
+          });
+        }
 
         if (!validation.ok || !validation.value) {
           throw new StructuredExtractionDeclinedError(
@@ -142,10 +146,12 @@ export class DeepSeekOcrExtractor {
           );
         }
 
-        await this.tempManager.writeJson(`${fileMeta.hash}-validated.json`, {
-          model,
-          extraction: validation.value
-        });
+        if (this.shouldPersistTempArtifacts()) {
+          await this.tempManager.writeJson(`${fileMeta.hash}-validated.json`, {
+            model,
+            extraction: validation.value
+          });
+        }
         return validation.value;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -185,11 +191,19 @@ export class DeepSeekOcrExtractor {
   }
 
   private async persistFirstPagePdf(docHash: string, firstPagePdfUrl: string): Promise<void> {
+    if (!this.shouldPersistTempArtifacts()) {
+      return;
+    }
+
     try {
       await this.tempManager.writeDataUrl(`${docHash}-page1.pdf`, firstPagePdfUrl);
     } catch (error) {
       console.warn('[extractor] 写入 DeepSeek-OCR 首页 PDF 调试文件失败:', error);
     }
+  }
+
+  private shouldPersistTempArtifacts(): boolean {
+    return this.settings.logLevel === 'debug';
   }
 
   private async extractFirstPagePdfDataUrl(arrayBuffer: ArrayBuffer): Promise<string> {
