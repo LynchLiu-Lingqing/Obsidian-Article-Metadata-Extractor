@@ -5,6 +5,7 @@ describe('QueueManager 状态持久化', () => {
   const mockApp = {
     vault: {
       getAbstractFileByPath: jest.fn(),
+      readBinary: jest.fn(),
       on: jest.fn(),
       offref: jest.fn(),
       recurseChildren: jest.fn()
@@ -104,5 +105,93 @@ describe('QueueManager 状态持久化', () => {
     expect(decision).toBe('skip');
     expect(showInfoSpy).not.toHaveBeenCalled();
     showInfoSpy.mockRestore();
+  });
+
+  test('同路径且文件快照未变化的已完成任务不应重新读取整个 PDF', async () => {
+    const readBinary = jest.fn().mockResolvedValue(new ArrayBuffer(16));
+    const app = {
+      vault: {
+        getAbstractFileByPath: jest.fn(),
+        readBinary,
+        on: jest.fn(),
+        offref: jest.fn(),
+        recurseChildren: jest.fn()
+      }
+    };
+
+    const manager = new QueueManager(app as any, 2, 1.5, {
+      initialState: {
+        pending: [],
+        processing: [],
+        completed: [
+          {
+            id: 'done-same-path',
+            pdfPath: 'attachments/already-done.pdf',
+            pdfHash: 'hash-same-path',
+            addedAt: '2026-02-10T00:00:00.000Z',
+            status: 'completed',
+            retryCount: 0,
+            fileSize: 2048,
+            fileMtime: 1700000000000
+          } as any
+        ],
+        failed: []
+      }
+    });
+
+    await manager.addTask({
+      path: 'attachments/already-done.pdf',
+      name: 'already-done.pdf',
+      stat: {
+        size: 2048,
+        mtime: 1700000000000
+      }
+    } as any);
+
+    expect(readBinary).not.toHaveBeenCalled();
+    expect(manager.getQueueSnapshot().pending).toHaveLength(0);
+  });
+
+  test('文件去重索引应独立于 completed 历史存在', async () => {
+    const readBinary = jest.fn().mockResolvedValue(new ArrayBuffer(16));
+    const app = {
+      vault: {
+        getAbstractFileByPath: jest.fn(),
+        readBinary,
+        on: jest.fn(),
+        offref: jest.fn(),
+        recurseChildren: jest.fn()
+      }
+    };
+
+    const manager = new QueueManager(app as any, 2, 1.5, {
+      initialState: {
+        pending: [],
+        processing: [],
+        completed: [],
+        failed: []
+      },
+      initialProcessedFiles: [
+        {
+          pdfPath: 'attachments/indexed.pdf',
+          pdfHash: 'hash-indexed',
+          fileSize: 4096,
+          fileMtime: 1800000000000,
+          processedAt: '2026-03-18T00:00:00.000Z'
+        } as any
+      ]
+    } as any);
+
+    await manager.addTask({
+      path: 'attachments/indexed.pdf',
+      name: 'indexed.pdf',
+      stat: {
+        size: 4096,
+        mtime: 1800000000000
+      }
+    } as any);
+
+    expect(readBinary).not.toHaveBeenCalled();
+    expect(manager.getQueueSnapshot().completed).toHaveLength(0);
   });
 });

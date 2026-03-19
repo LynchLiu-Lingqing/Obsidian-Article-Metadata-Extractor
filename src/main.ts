@@ -7,7 +7,9 @@ import {
   PluginPersistedData,
   PluginSettings,
   DEFAULT_SETTINGS,
-  PersistedProcessingQueue
+  PersistedProcessedFileRecord,
+  PersistedProcessingQueue,
+  ReferenceConflictResolution
 } from './types';
 import { PdfMetadataSettingsTab } from './settings';
 import { CoreProcessor } from './core/processor';
@@ -21,6 +23,7 @@ import { ChinesePipeline } from './pipeline/chinese-pipeline';
 import { EnglishPipeline } from './pipeline/english-pipeline';
 import { NoteCreator } from './store/note-creator';
 import { CandidateSelectionModal } from './ui/candidate-modal';
+import { ReferenceConflictModal } from './ui/reference-conflict-modal';
 import { TaskStatusModal } from './ui/task-panel';
 import { LitInfoRenderer } from './ui/litinfo-renderer';
 import { FileUtils, NotificationUtils, StringUtils } from './utils/file-utils';
@@ -35,6 +38,7 @@ import { setUiLanguage, t } from './i18n';
 export default class PdfMetadataPlugin extends Plugin {
   settings: PluginSettings = DEFAULT_SETTINGS;
   private queueState: PersistedProcessingQueue | undefined = undefined;
+  private processedFilesState: PersistedProcessedFileRecord[] | undefined = undefined;
   coreProcessor: CoreProcessor | null = null;
   cnkiFetcher: CNKIFetcher | null = null;
   crossrefFetcher: CrossrefFetcher | null = null;
@@ -139,7 +143,8 @@ export default class PdfMetadataPlugin extends Plugin {
           this.queueState = state;
           void this.persistPluginData();
         },
-        this.queueState
+        this.queueState,
+        this.processedFilesState
       );
       
       this.cnkiFetcher = this.createCnkiFetcher();
@@ -356,36 +361,92 @@ export default class PdfMetadataPlugin extends Plugin {
     try {
       if (!this.noteCreator) return;
 
-      // 检查是否已存在相同文献
       const existingPath = await this.noteCreator.findExistingReference(candidate.cslJson);
-      const targetBundleDir = existingPath
-        ? this.normalizeDirPath(this.getParentPath(existingPath))
-        : this.noteCreator.generateReferenceFolderPath(candidate.cslJson, evidence);
-      const finalPdfPaths = await this.organizePdfFiles(candidate.cslJson, pdfPaths, targetBundleDir);
-      
       if (existingPath) {
-        // 更新现有笔记
+        const existingPdfPaths = await this.noteCreator.getManagedPdfPaths(existingPath);
+        const resolution = await this.resolveReferenceConflict(existingPath, candidate, pdfPaths);
+
+        if (resolution === 'cancel') {
+          NotificationUtils.showInfo(t('info_reference_conflict_cancelled'));
+          return;
+        }
+
+        if (resolution === 'create_separate') {
+          const baseBundleDir = this.noteCreator.generateReferenceFolderPath(candidate.cslJson, evidence);
+          const uniqueBundleDir = await this.noteCreator.ensureUniqueReferenceFolderPath(baseBundleDir);
+          const finalPdfPaths = await this.organizePdfFiles(candidate.cslJson, pdfPaths, uniqueBundleDir);
+          const notePath = await this.noteCreator.createLiteratureNote(
+            candidate.cslJson,
+            evidence,
+            candidate,
+            finalPdfPaths,
+            { referenceFolderPath: uniqueBundleDir }
+          );
+          NotificationUtils.showSuccess(t('success_reference_created', { path: notePath }));
+          return;
+        }
+
+        const mergedPdfPaths = resolution === 'merge_keep_new_pdf'
+          ? await this.mergeIncomingPdfIntoReference(candidate.cslJson, pdfPaths, existingPath, existingPdfPaths)
+          : await this.keepExistingPdfOnly(pdfPaths, existingPdfPaths);
+
         await this.noteCreator.updateLiteratureNote(
           existingPath,
           candidate.cslJson,
           evidence,
           candidate,
-          finalPdfPaths
+          mergedPdfPaths
         );
         NotificationUtils.showSuccess(t('success_reference_updated', { path: existingPath }));
-      } else {
-        // 创建新笔记
-        const notePath = await this.noteCreator.createLiteratureNote(
-          candidate.cslJson,
-          evidence,
-          candidate,
-          finalPdfPaths
-        );
-        NotificationUtils.showSuccess(t('success_reference_created', { path: notePath }));
+        return;
       }
+
+      const targetBundleDir = this.noteCreator.generateReferenceFolderPath(candidate.cslJson, evidence);
+      const finalPdfPaths = await this.organizePdfFiles(candidate.cslJson, pdfPaths, targetBundleDir);
+      const notePath = await this.noteCreator.createLiteratureNote(
+        candidate.cslJson,
+        evidence,
+        candidate,
+        finalPdfPaths
+      );
+      NotificationUtils.showSuccess(t('success_reference_created', { path: notePath }));
     } catch (error) {
       console.error('创建/更新笔记失败:', error);
       throw error;
+    }
+  }
+
+  private async mergeIncomingPdfIntoReference(
+    cslJson: CSLJSON,
+    incomingPdfPaths: string[],
+    existingPath: string,
+    existingPdfPaths: string[]
+  ): Promise<string[]> {
+    const targetBundleDir = this.normalizeDirPath(this.getParentPath(existingPath));
+    const organizedIncomingPdfPaths = await this.organizePdfFiles(cslJson, incomingPdfPaths, targetBundleDir);
+    return Array.from(new Set([...existingPdfPaths, ...organizedIncomingPdfPaths]));
+  }
+
+  private async keepExistingPdfOnly(
+    incomingPdfPaths: string[],
+    existingPdfPaths: string[]
+  ): Promise<string[]> {
+    await this.removePdfFiles(incomingPdfPaths, existingPdfPaths);
+    return [...existingPdfPaths];
+  }
+
+  private async removePdfFiles(pdfPaths: string[], protectedPaths: string[] = []): Promise<void> {
+    const protectedPathSet = new Set(protectedPaths);
+
+    for (const path of pdfPaths) {
+      if (!path || protectedPathSet.has(path)) {
+        continue;
+      }
+
+      const file = this.app.vault.getAbstractFileByPath(path);
+      if (file instanceof TFile) {
+        await this.app.vault.delete(file);
+      }
     }
   }
 
@@ -541,6 +602,24 @@ export default class PdfMetadataPlugin extends Plugin {
     modal.open();
   }
 
+  private async resolveReferenceConflict(
+    existingPath: string,
+    candidate: Candidate,
+    pdfPaths: string[]
+  ): Promise<ReferenceConflictResolution> {
+    return new Promise((resolve) => {
+      const modal = new ReferenceConflictModal(
+        this.app,
+        existingPath,
+        candidate,
+        pdfPaths,
+        this.settings.uiLanguage
+      );
+      modal.onResolve((decision) => resolve(decision));
+      modal.open();
+    });
+  }
+
   private async confirmWithDialog(message: string, defaultValue: boolean): Promise<boolean> {
     const dialogFn = typeof globalThis.confirm === 'function'
       ? globalThis.confirm.bind(globalThis)
@@ -576,17 +655,20 @@ export default class PdfMetadataPlugin extends Plugin {
     if (!data) {
       this.settings = { ...DEFAULT_SETTINGS };
       this.queueState = undefined;
+      this.processedFilesState = undefined;
       setUiLanguage(this.settings.uiLanguage);
       return;
     }
 
     const maybePersistedData = data as PluginPersistedData;
-    if (maybePersistedData.settings || maybePersistedData.queueState) {
+    if (maybePersistedData.settings || maybePersistedData.queueState || maybePersistedData.processedFiles) {
       const rawSettings = maybePersistedData.settings || {};
       this.settings = Object.assign({}, DEFAULT_SETTINGS, rawSettings);
       this.migrateWatchDirsToWholeVaultIfNeeded();
       this.migrateCNKICredentials(rawSettings);
       this.queueState = maybePersistedData.queueState;
+      this.processedFilesState = maybePersistedData.processedFiles
+        || this.migrateProcessedFilesFromLegacyQueue(maybePersistedData.queueState);
       setUiLanguage(this.settings.uiLanguage);
       return;
     }
@@ -597,6 +679,7 @@ export default class PdfMetadataPlugin extends Plugin {
     this.migrateWatchDirsToWholeVaultIfNeeded();
     this.migrateCNKICredentials(rawLegacySettings);
     this.queueState = undefined;
+    this.processedFilesState = undefined;
     setUiLanguage(this.settings.uiLanguage);
   }
 
@@ -656,6 +739,25 @@ export default class PdfMetadataPlugin extends Plugin {
     return '';
   }
 
+  private migrateProcessedFilesFromLegacyQueue(
+    queueState?: PersistedProcessingQueue
+  ): PersistedProcessedFileRecord[] | undefined {
+    const completed = queueState?.completed || [];
+    if (completed.length === 0) {
+      return undefined;
+    }
+
+    return completed
+      .filter((task) => !!task.pdfHash)
+      .map((task) => ({
+        pdfPath: task.pdfPath,
+        pdfHash: task.pdfHash,
+        fileSize: task.fileSize,
+        fileMtime: task.fileMtime,
+        processedAt: task.processedAt || task.addedAt
+      }));
+  }
+
   /**
    * 保存设置
    */
@@ -708,11 +810,13 @@ export default class PdfMetadataPlugin extends Plugin {
   private async persistPluginData(): Promise<void> {
     if (this.coreProcessor) {
       this.queueState = this.coreProcessor.getQueuePersistedState();
+      this.processedFilesState = this.coreProcessor.getProcessedFilePersistedState();
     }
 
     const payload: PluginPersistedData = {
       settings: this.settings,
-      queueState: this.queueState
+      queueState: this.queueState,
+      processedFiles: this.processedFilesState
     };
     await this.saveData(payload);
   }

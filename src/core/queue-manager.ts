@@ -1,5 +1,11 @@
 import { App, TFile } from 'obsidian';
-import { PersistedProcessingQueue, PersistedProcessingTask, ProcessingQueue, ProcessingTask } from '../types';
+import {
+  PersistedProcessedFileRecord,
+  PersistedProcessingQueue,
+  PersistedProcessingTask,
+  ProcessingQueue,
+  ProcessingTask
+} from '../types';
 import { ParseProgressTracker, ParseStatus } from '../ui/progress-notifier';
 import { FileUtils, NotificationUtils } from '../utils/file-utils';
 import { VaultUtils } from '../utils/vault-utils';
@@ -9,6 +15,7 @@ export interface QueueManagerOptions {
   taskHandler?: (pdfPath: string) => Promise<void>;
   onQueueChanged?: (state: PersistedProcessingQueue) => void;
   initialState?: PersistedProcessingQueue;
+  initialProcessedFiles?: PersistedProcessedFileRecord[];
   onDuplicateTask?: (payload: { incomingPath: string; existingTask: ProcessingTask }) => Promise<'skip' | 'reprocess'>;
 }
 
@@ -20,6 +27,11 @@ export class QueueManager {
   private vaultUtils: VaultUtils;
   private queue: ProcessingQueue;
   private processingTasks: Set<string> = new Set();
+  private processedFiles: PersistedProcessedFileRecord[] = [];
+  private processedFileByPath: Map<string, PersistedProcessedFileRecord> = new Map();
+  private processedFileByHash: Map<string, PersistedProcessedFileRecord> = new Map();
+  private readonly recentCompletedLimit = 20;
+  private readonly processedFileLimit = 2000;
   private maxConcurrent: number;
   private rateLimit: number; // requests per second
   private lastRequestTime: number = 0;
@@ -40,7 +52,7 @@ export class QueueManager {
     this.taskHandler = options?.taskHandler;
     this.onQueueChanged = options?.onQueueChanged;
     this.onDuplicateTask = options?.onDuplicateTask;
-    
+
     this.queue = {
       pending: [],
       processing: [],
@@ -51,6 +63,22 @@ export class QueueManager {
     if (options?.initialState) {
       this.restoreQueue(options.initialState);
     }
+
+    if (options?.initialProcessedFiles) {
+      this.restoreProcessedFiles(options.initialProcessedFiles);
+    } else if (options?.initialState?.completed?.length) {
+      this.restoreProcessedFiles(
+        options.initialState.completed
+          .filter((task) => !!task.pdfHash)
+          .map((task) => ({
+            pdfPath: task.pdfPath,
+            pdfHash: task.pdfHash,
+            fileSize: task.fileSize,
+            fileMtime: task.fileMtime,
+            processedAt: task.processedAt || task.addedAt
+          }))
+      );
+    }
   }
 
   /**
@@ -58,32 +86,36 @@ export class QueueManager {
    */
   async addTask(pdfFile: TFile): Promise<void> {
     try {
-      // 检查文件是否已经在处理中
       if (this.processingTasks.has(pdfFile.path)) {
-        console.log(`文件已在处理队列中: ${pdfFile.path}`);
         return;
       }
 
-      // 计算文件哈希用于去重
-      const fileContent = await this.vaultUtils.readFile(pdfFile);
-      const hash = await FileUtils.calculateFileHash(new File([fileContent], pdfFile.name));
-      
-      // 检查是否已存在相同哈希的任务
-      const existingTask = this.findTaskByHash(hash);
-      if (existingTask) {
-        const duplicateDecision = await this.handleDuplicateTask(pdfFile.path, existingTask);
-        if (duplicateDecision === 'skip') {
-          console.log(`发现重复文件，按用户策略跳过: ${pdfFile.path}`);
-          return;
-        }
-        this.removeTaskById(existingTask.id);
+      const processedByPath = this.processedFileByPath.get(pdfFile.path);
+      if (this.isSameFileSnapshot(pdfFile, processedByPath)) {
+        return;
       }
 
-      // 创建新任务
+      const fileContent = await this.vaultUtils.readFile(pdfFile);
+      const hash = await FileUtils.calculateFileHash(new File([fileContent], pdfFile.name));
+
+      const activeTask = this.findActiveTaskByHash(hash);
+      if (activeTask) {
+        const duplicateDecision = await this.handleDuplicateTask(pdfFile.path, activeTask);
+        if (duplicateDecision === 'skip') {
+          return;
+        }
+      }
+
+      if (this.processedFileByHash.has(hash)) {
+        return;
+      }
+
       const task: ProcessingTask = {
         id: this.generateTaskId(),
         pdfPath: pdfFile.path,
         pdfHash: hash,
+        fileSize: pdfFile.stat?.size,
+        fileMtime: pdfFile.stat?.mtime,
         addedAt: new Date(),
         status: 'pending',
         retryCount: 0
@@ -92,10 +124,8 @@ export class QueueManager {
       this.queue.pending.push(task);
       this.processingTasks.add(pdfFile.path);
       this.emitQueueChange();
-      
+
       NotificationUtils.showInfo(t('queue_added', { name: pdfFile.name }));
-      
-      // 尝试开始处理
       void this.processNext();
     } catch (error) {
       NotificationUtils.showError(t('queue_add_failed', { message: error.message }));
@@ -106,22 +136,19 @@ export class QueueManager {
    * 处理下一个任务
    */
   private async processNext(): Promise<void> {
-    // 检查并发限制
     if (this.queue.processing.length >= this.maxConcurrent) {
       return;
     }
 
-    // 获取下一个待处理任务
     const nextTask = this.queue.pending.shift();
     if (!nextTask) {
       return;
     }
 
-    // 应用速率限制
     const now = Date.now();
     const timeSinceLastRequest = now - this.lastRequestTime;
     const minInterval = 1000 / this.rateLimit;
-    
+
     if (timeSinceLastRequest < minInterval) {
       const delay = minInterval - timeSinceLastRequest;
       setTimeout(() => {
@@ -139,8 +166,7 @@ export class QueueManager {
     this.lastRequestTime = Date.now();
     task.status = 'processing';
     this.queue.processing.push(task);
-    
-    // 创建进度跟踪器
+
     const fileName = task.pdfPath.split('/').pop() || task.pdfPath;
     const progressTracker = new ParseProgressTracker(fileName);
 
@@ -150,42 +176,41 @@ export class QueueManager {
       if (this.taskHandler) {
         await this.taskHandler(task.pdfPath);
       } else {
-        // 保底行为：若未注入处理器，不阻塞队列但给出告警
         console.warn(`任务处理器未注册，跳过实际处理: ${task.pdfPath}`);
       }
-      
+
       progressTracker.updateStatus(ParseStatus.COMPLETED, t('progress_done'));
       task.status = 'completed';
       task.processedAt = new Date();
-      
-      // 移动任务到完成队列
-      const index = this.queue.processing.findIndex(t => t.id === task.id);
+      this.rememberProcessedFile(task);
+
+      const index = this.queue.processing.findIndex((currentTask) => currentTask.id === task.id);
       if (index !== -1) {
         this.queue.processing.splice(index, 1);
         this.queue.completed.push(task);
+        if (this.queue.completed.length > this.recentCompletedLimit) {
+          this.queue.completed = this.queue.completed.slice(-this.recentCompletedLimit);
+        }
       }
       this.emitQueueChange();
-      
+
       this.processingTasks.delete(task.pdfPath);
       progressTracker.showComplete(true);
-      
     } catch (error) {
       task.status = 'failed';
       task.error = error.message;
       task.processedAt = new Date();
-      
-      // 移动任务到失败队列
-      const index = this.queue.processing.findIndex(t => t.id === task.id);
+
+      const index = this.queue.processing.findIndex((currentTask) => currentTask.id === task.id);
       if (index !== -1) {
         this.queue.processing.splice(index, 1);
         this.queue.failed.push(task);
       }
       this.emitQueueChange();
-      
+
       this.processingTasks.delete(task.pdfPath);
       progressTracker.showError(t('queue_failed'), error as Error, t('queue_file_label', { path: task.pdfPath }));
     } finally {
-      // 尝试处理下一个任务
       void this.processNext();
     }
   }
@@ -196,15 +221,16 @@ export class QueueManager {
   async retryFailedTasks(): Promise<void> {
     const failedTasks = [...this.queue.failed];
     this.queue.failed = [];
-    
+
     for (const task of failedTasks) {
       task.retryCount++;
       task.status = 'pending';
       task.error = undefined;
       this.queue.pending.push(task);
+      this.processingTasks.add(task.pdfPath);
     }
     this.emitQueueChange();
-    
+
     NotificationUtils.showInfo(t('queue_retry_enqueued', { count: failedTasks.length }));
     await this.processNext();
   }
@@ -237,8 +263,8 @@ export class QueueManager {
       processing: this.queue.processing.length,
       completed: this.queue.completed.length,
       failed: this.queue.failed.length,
-      total: this.queue.pending.length + this.queue.processing.length + 
-             this.queue.completed.length + this.queue.failed.length
+      total: this.queue.pending.length + this.queue.processing.length
+        + this.queue.completed.length + this.queue.failed.length
     };
   }
 
@@ -259,28 +285,22 @@ export class QueueManager {
    */
   getPersistedState(): PersistedProcessingQueue {
     return {
-      pending: this.queue.pending.map(task => this.toPersistedTask(task)),
-      processing: this.queue.processing.map(task => this.toPersistedTask(task)),
-      completed: this.queue.completed.map(task => this.toPersistedTask(task)),
-      failed: this.queue.failed.map(task => this.toPersistedTask(task))
+      pending: this.queue.pending.map((task) => this.toPersistedTask(task)),
+      processing: this.queue.processing.map((task) => this.toPersistedTask(task)),
+      completed: this.queue.completed.map((task) => this.toPersistedTask(task)),
+      failed: this.queue.failed.map((task) => this.toPersistedTask(task))
     };
   }
 
-  /**
-   * 根据哈希查找任务
-   */
-  private findTaskByHash(hash: string): ProcessingTask | undefined {
-    const allTasks = [
-      ...this.queue.pending,
-      ...this.queue.processing,
-      ...this.queue.completed,
-      ...this.queue.failed
-    ];
-    return allTasks.find(task => task.pdfHash === hash);
+  getPersistedProcessedFiles(): PersistedProcessedFileRecord[] {
+    return [...this.processedFiles];
+  }
+
+  private findActiveTaskByHash(hash: string): ProcessingTask | undefined {
+    return [...this.queue.pending, ...this.queue.processing].find((task) => task.pdfHash === hash);
   }
 
   private async handleDuplicateTask(incomingPath: string, existingTask: ProcessingTask): Promise<'skip' | 'reprocess'> {
-    // 正在进行中的任务不允许重复排队，避免并发覆盖
     if (existingTask.status === 'pending' || existingTask.status === 'processing') {
       return 'skip';
     }
@@ -293,7 +313,6 @@ export class QueueManager {
       }
     }
 
-    // 已完成任务默认跳过，避免插件重启或目录重扫时重复识别同一 PDF。
     if (existingTask.status === 'completed') {
       return 'skip';
     }
@@ -302,13 +321,6 @@ export class QueueManager {
       name: incomingPath.split('/').pop() || incomingPath
     }));
     return 'reprocess';
-  }
-
-  private removeTaskById(taskId: string): void {
-    this.queue.pending = this.queue.pending.filter(task => task.id !== taskId);
-    this.queue.processing = this.queue.processing.filter(task => task.id !== taskId);
-    this.queue.completed = this.queue.completed.filter(task => task.id !== taskId);
-    this.queue.failed = this.queue.failed.filter(task => task.id !== taskId);
   }
 
   /**
@@ -338,14 +350,13 @@ export class QueueManager {
   }
 
   private restoreQueue(state: PersistedProcessingQueue): void {
-    this.queue.pending = (state.pending ?? []).map(task => this.fromPersistedTask(task));
-    this.queue.processing = (state.processing ?? []).map(task => this.fromPersistedTask(task));
-    this.queue.completed = (state.completed ?? []).map(task => this.fromPersistedTask(task));
-    this.queue.failed = (state.failed ?? []).map(task => this.fromPersistedTask(task));
+    this.queue.pending = (state.pending ?? []).map((task) => this.fromPersistedTask(task));
+    this.queue.processing = (state.processing ?? []).map((task) => this.fromPersistedTask(task));
+    this.queue.completed = (state.completed ?? []).map((task) => this.fromPersistedTask(task)).slice(-this.recentCompletedLimit);
+    this.queue.failed = (state.failed ?? []).map((task) => this.fromPersistedTask(task));
 
-    // 恢复后将处理中任务回收至待处理，避免插件重启后任务悬空
     if (this.queue.processing.length > 0) {
-      const recovered = this.queue.processing.map(task => ({
+      const recovered = this.queue.processing.map((task) => ({
         ...task,
         status: 'pending' as const
       }));
@@ -354,8 +365,15 @@ export class QueueManager {
     }
 
     this.processingTasks = new Set(
-      [...this.queue.pending, ...this.queue.processing].map(task => task.pdfPath)
+      [...this.queue.pending, ...this.queue.processing].map((task) => task.pdfPath)
     );
+  }
+
+  private restoreProcessedFiles(records: PersistedProcessedFileRecord[]): void {
+    this.processedFiles = [...records]
+      .sort((left, right) => new Date(left.processedAt).getTime() - new Date(right.processedAt).getTime())
+      .slice(-this.processedFileLimit);
+    this.rebuildProcessedFileIndexes();
   }
 
   private toPersistedTask(task: ProcessingTask): PersistedProcessingTask {
@@ -363,6 +381,8 @@ export class QueueManager {
       id: task.id,
       pdfPath: task.pdfPath,
       pdfHash: task.pdfHash,
+      fileSize: task.fileSize,
+      fileMtime: task.fileMtime,
       addedAt: task.addedAt.toISOString(),
       status: task.status,
       retryCount: task.retryCount,
@@ -376,11 +396,67 @@ export class QueueManager {
       id: task.id,
       pdfPath: task.pdfPath,
       pdfHash: task.pdfHash,
+      fileSize: task.fileSize,
+      fileMtime: task.fileMtime,
       addedAt: new Date(task.addedAt),
       status: task.status,
       retryCount: task.retryCount,
       error: task.error,
       processedAt: task.processedAt ? new Date(task.processedAt) : undefined
     };
+  }
+
+  private rememberProcessedFile(task: ProcessingTask): void {
+    const processedAt = task.processedAt?.toISOString();
+    if (!processedAt) {
+      return;
+    }
+
+    this.processedFiles.push({
+      pdfPath: task.pdfPath,
+      pdfHash: task.pdfHash,
+      fileSize: task.fileSize,
+      fileMtime: task.fileMtime,
+      processedAt
+    });
+
+    if (this.processedFiles.length > this.processedFileLimit) {
+      this.processedFiles = this.processedFiles.slice(-this.processedFileLimit);
+    }
+
+    this.rebuildProcessedFileIndexes();
+  }
+
+  private isSameFileSnapshot(
+    pdfFile: TFile,
+    existingRecord?: PersistedProcessedFileRecord
+  ): boolean {
+    return !!existingRecord
+      && existingRecord.pdfPath === pdfFile.path
+      && typeof existingRecord.fileSize === 'number'
+      && typeof existingRecord.fileMtime === 'number'
+      && existingRecord.fileSize === pdfFile.stat?.size
+      && existingRecord.fileMtime === pdfFile.stat?.mtime;
+  }
+
+  private rebuildProcessedFileIndexes(): void {
+    this.processedFileByPath.clear();
+    this.processedFileByHash.clear();
+
+    for (const record of this.processedFiles) {
+      const existingPathRecord = this.processedFileByPath.get(record.pdfPath);
+      if (!existingPathRecord || this.isRecordNewer(record, existingPathRecord)) {
+        this.processedFileByPath.set(record.pdfPath, record);
+      }
+
+      const existingHashRecord = this.processedFileByHash.get(record.pdfHash);
+      if (!existingHashRecord || this.isRecordNewer(record, existingHashRecord)) {
+        this.processedFileByHash.set(record.pdfHash, record);
+      }
+    }
+  }
+
+  private isRecordNewer(candidate: PersistedProcessedFileRecord, current: PersistedProcessedFileRecord): boolean {
+    return new Date(candidate.processedAt).getTime() >= new Date(current.processedAt).getTime();
   }
 }

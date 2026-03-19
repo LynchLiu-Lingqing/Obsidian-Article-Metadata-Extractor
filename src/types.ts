@@ -144,6 +144,8 @@ export interface ProcessingTask {
   id: string;
   pdfPath: string;
   pdfHash: string;
+  fileSize?: number;
+  fileMtime?: number;
   addedAt: Date;
   status: TaskStatus;
   retryCount: number;
@@ -167,6 +169,8 @@ export interface PersistedProcessingTask {
   id: string;
   pdfPath: string;
   pdfHash: string;
+  fileSize?: number;
+  fileMtime?: number;
   addedAt: string;
   status: TaskStatus;
   retryCount: number;
@@ -181,9 +185,24 @@ export interface PersistedProcessingQueue {
   failed: PersistedProcessingTask[];
 }
 
+export interface PersistedProcessedFileRecord {
+  pdfPath: string;
+  pdfHash: string;
+  fileSize?: number;
+  fileMtime?: number;
+  processedAt: string;
+}
+
+export type ReferenceConflictResolution =
+  | 'merge_keep_new_pdf'
+  | 'merge_delete_new_pdf'
+  | 'create_separate'
+  | 'cancel';
+
 export interface PluginPersistedData {
   settings?: Partial<PluginSettings>;
   queueState?: PersistedProcessingQueue;
+  processedFiles?: PersistedProcessedFileRecord[];
 }
 
 // 配置类型

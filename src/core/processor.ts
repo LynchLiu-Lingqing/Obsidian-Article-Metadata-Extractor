@@ -1,5 +1,11 @@
 import { App } from 'obsidian';
-import { PersistedProcessingQueue, PluginSettings, ProcessingQueue, ProcessingTask } from '../types';
+import {
+  PersistedProcessedFileRecord,
+  PersistedProcessingQueue,
+  PluginSettings,
+  ProcessingQueue,
+  ProcessingTask
+} from '../types';
 import { ParseProgressTracker, ParseStatus } from '../ui/progress-notifier';
 import { PDFWatcher } from './pdf-watcher';
 import { QueueManager } from './queue-manager';
@@ -21,6 +27,7 @@ export class CoreProcessor {
     taskHandler?: (pdfPath: string) => Promise<void>,
     onQueueChanged?: (state: PersistedProcessingQueue) => void,
     initialQueueState?: PersistedProcessingQueue,
+    initialProcessedFiles?: PersistedProcessedFileRecord[],
     onDuplicateTask?: (payload: { incomingPath: string; existingTask: ProcessingTask }) => Promise<'skip' | 'reprocess'>
   ) {
     this.app = app;
@@ -35,6 +42,7 @@ export class CoreProcessor {
         taskHandler,
         onQueueChanged,
         initialState: initialQueueState,
+        initialProcessedFiles,
         onDuplicateTask
       }
     );
@@ -131,6 +139,10 @@ export class CoreProcessor {
 
   getQueuePersistedState(): PersistedProcessingQueue {
     return this.queueManager.getPersistedState();
+  }
+
+  getProcessedFilePersistedState(): PersistedProcessedFileRecord[] {
+    return this.queueManager.getPersistedProcessedFiles();
   }
 
   /**

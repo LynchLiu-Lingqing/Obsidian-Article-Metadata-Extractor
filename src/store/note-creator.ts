@@ -32,10 +32,13 @@ export class NoteCreator {
     cslJson: CSLJSON,
     evidence: Evidence,
     candidate: Candidate,
-    pdfPaths: string[]
+    pdfPaths: string[],
+    options?: {
+      referenceFolderPath?: string;
+    }
   ): Promise<string> {
     try {
-      const referenceFolderPath = this.generateReferenceFolderPath(cslJson, evidence);
+      const referenceFolderPath = options?.referenceFolderPath || this.generateReferenceFolderPath(cslJson, evidence);
       await this.vaultUtils.ensureDirectoryExists(referenceFolderPath.replace(/\/$/, ''));
       const noteFilename = this.generateNoteFilename(cslJson, evidence);
       const notePath = `${referenceFolderPath}${noteFilename}`;
@@ -78,6 +81,24 @@ export class NoteCreator {
       : `${this.settings.referencesDir}/`;
 
     return `${baseDir}${folderName}/`;
+  }
+
+  async ensureUniqueReferenceFolderPath(referenceFolderPath: string): Promise<string> {
+    const normalized = referenceFolderPath.endsWith('/') ? referenceFolderPath : `${referenceFolderPath}/`;
+    const base = normalized.replace(/\/$/, '');
+
+    if (!(await this.vaultUtils.fileExists(base))) {
+      return normalized;
+    }
+
+    for (let index = 1; index <= 99; index++) {
+      const candidate = `${base} (${index})`;
+      if (!(await this.vaultUtils.fileExists(candidate))) {
+        return `${candidate}/`;
+      }
+    }
+
+    return normalized;
   }
 
   /**
@@ -229,6 +250,30 @@ export class NoteCreator {
       console.warn('查找现有文献失败:', error);
       return null;
     }
+  }
+
+  async getManagedPdfPaths(notePath: string): Promise<string[]> {
+    const file = this.app.vault.getAbstractFileByPath(notePath);
+    if (!file) {
+      return [];
+    }
+
+    const content = await this.app.vault.read(file as any);
+    const managedBlockMatch = content.match(
+      new RegExp(`${this.escapeRegExp(AUTO_BLOCK_START)}([\\s\\S]*?)${this.escapeRegExp(AUTO_BLOCK_END)}`)
+    );
+
+    if (!managedBlockMatch?.[1]) {
+      return [];
+    }
+
+    return Array.from(
+      new Set(
+        Array.from(managedBlockMatch[1].matchAll(/\[\[([^\]]+?\.pdf)\]\]/gi))
+          .map((match) => match[1].trim())
+          .filter(Boolean)
+      )
+    );
   }
 
   /**

@@ -4279,7 +4279,7 @@ __export(main_exports, {
   default: () => PdfMetadataPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian9 = require("obsidian");
+var import_obsidian10 = require("obsidian");
 
 // src/types.ts
 var DEFAULT_SETTINGS = {
@@ -4389,6 +4389,16 @@ var messages = {
     candidate_publication: "\u53D1\u8868: {{value}}",
     candidate_source: "\u6570\u636E\u6E90: {{value}}",
     candidate_score_details: "\u6807\u9898\u76F8\u4F3C: {{title}} | \u4F5C\u8005\u91CD\u5408: {{author}} | \u5E74\u4EFD\u4E00\u81F4: {{year}}",
+    reference_conflict_title: "\u53D1\u73B0\u7591\u4F3C\u91CD\u590D\u6587\u732E",
+    reference_conflict_desc: "\u8FD9\u7BC7\u6587\u732E\u5DF2\u5B58\u5728\u4E8E\u53C2\u8003\u6587\u732E\u5E93\u4E2D\u3002\u8BF7\u9009\u62E9\u5982\u4F55\u5904\u7406\u65B0\u5BFC\u5165\u7684 PDF\u3002",
+    reference_conflict_existing_note: "\u73B0\u6709\u6587\u732E\u7B14\u8BB0: {{value}}",
+    reference_conflict_incoming_files: "\u65B0\u5BFC\u5165 PDF: {{value}}",
+    reference_conflict_candidate_title: "\u8BC6\u522B\u6807\u9898: {{value}}",
+    reference_conflict_merge_keep: "\u5E76\u5165\u5E76\u4FDD\u7559\u65B0 PDF",
+    reference_conflict_merge_delete: "\u5E76\u5165\u5E76\u5220\u9664\u65B0 PDF",
+    reference_conflict_create_separate: "\u521B\u5EFA\u72EC\u7ACB\u6761\u76EE",
+    reference_conflict_cancel: "\u53D6\u6D88",
+    info_reference_conflict_cancelled: "\u5DF2\u53D6\u6D88\u91CD\u590D\u6587\u732E\u5904\u7406",
     task_panel_title: "\u4EFB\u52A1\u5904\u7406\u72B6\u6001",
     task_panel_refresh: "\u5237\u65B0",
     task_panel_close: "\u5173\u95ED",
@@ -4503,6 +4513,16 @@ var messages = {
     candidate_publication: "Publication: {{value}}",
     candidate_source: "Source: {{value}}",
     candidate_score_details: "Title: {{title}} | Authors: {{author}} | Year: {{year}}",
+    reference_conflict_title: "Possible duplicate reference detected",
+    reference_conflict_desc: "This reference already exists in your library. Choose how to handle the newly imported PDF.",
+    reference_conflict_existing_note: "Existing reference note: {{value}}",
+    reference_conflict_incoming_files: "Incoming PDF: {{value}}",
+    reference_conflict_candidate_title: "Detected title: {{value}}",
+    reference_conflict_merge_keep: "Merge and keep new PDF",
+    reference_conflict_merge_delete: "Merge and delete new PDF",
+    reference_conflict_create_separate: "Create separate entry",
+    reference_conflict_cancel: "Cancel",
+    info_reference_conflict_cancelled: "Duplicate reference handling cancelled",
     task_panel_title: "Task processing status",
     task_panel_refresh: "Refresh",
     task_panel_close: "Close",
@@ -5799,8 +5819,14 @@ ${bodyContent}${content}`;
 var QueueManager = class {
   constructor(app, maxConcurrent = 2, rateLimit = 1.5, options) {
     this.processingTasks = /* @__PURE__ */ new Set();
+    this.processedFiles = [];
+    this.processedFileByPath = /* @__PURE__ */ new Map();
+    this.processedFileByHash = /* @__PURE__ */ new Map();
+    this.recentCompletedLimit = 20;
+    this.processedFileLimit = 2e3;
     // requests per second
     this.lastRequestTime = 0;
+    var _a, _b;
     this.app = app;
     this.vaultUtils = new VaultUtils(app);
     this.maxConcurrent = maxConcurrent;
@@ -5817,32 +5843,52 @@ var QueueManager = class {
     if (options == null ? void 0 : options.initialState) {
       this.restoreQueue(options.initialState);
     }
+    if (options == null ? void 0 : options.initialProcessedFiles) {
+      this.restoreProcessedFiles(options.initialProcessedFiles);
+    } else if ((_b = (_a = options == null ? void 0 : options.initialState) == null ? void 0 : _a.completed) == null ? void 0 : _b.length) {
+      this.restoreProcessedFiles(
+        options.initialState.completed.filter((task) => !!task.pdfHash).map((task) => ({
+          pdfPath: task.pdfPath,
+          pdfHash: task.pdfHash,
+          fileSize: task.fileSize,
+          fileMtime: task.fileMtime,
+          processedAt: task.processedAt || task.addedAt
+        }))
+      );
+    }
   }
   /**
    * 添加任务到队列
    */
   addTask(pdfFile) {
     return __async(this, null, function* () {
+      var _a, _b;
       try {
         if (this.processingTasks.has(pdfFile.path)) {
-          console.log(`\u6587\u4EF6\u5DF2\u5728\u5904\u7406\u961F\u5217\u4E2D: ${pdfFile.path}`);
+          return;
+        }
+        const processedByPath = this.processedFileByPath.get(pdfFile.path);
+        if (this.isSameFileSnapshot(pdfFile, processedByPath)) {
           return;
         }
         const fileContent = yield this.vaultUtils.readFile(pdfFile);
         const hash = yield FileUtils.calculateFileHash(new File([fileContent], pdfFile.name));
-        const existingTask = this.findTaskByHash(hash);
-        if (existingTask) {
-          const duplicateDecision = yield this.handleDuplicateTask(pdfFile.path, existingTask);
+        const activeTask = this.findActiveTaskByHash(hash);
+        if (activeTask) {
+          const duplicateDecision = yield this.handleDuplicateTask(pdfFile.path, activeTask);
           if (duplicateDecision === "skip") {
-            console.log(`\u53D1\u73B0\u91CD\u590D\u6587\u4EF6\uFF0C\u6309\u7528\u6237\u7B56\u7565\u8DF3\u8FC7: ${pdfFile.path}`);
             return;
           }
-          this.removeTaskById(existingTask.id);
+        }
+        if (this.processedFileByHash.has(hash)) {
+          return;
         }
         const task = {
           id: this.generateTaskId(),
           pdfPath: pdfFile.path,
           pdfHash: hash,
+          fileSize: (_a = pdfFile.stat) == null ? void 0 : _a.size,
+          fileMtime: (_b = pdfFile.stat) == null ? void 0 : _b.mtime,
           addedAt: new Date(),
           status: "pending",
           retryCount: 0
@@ -5902,10 +5948,14 @@ var QueueManager = class {
         progressTracker.updateStatus("completed" /* COMPLETED */, t("progress_done"));
         task.status = "completed";
         task.processedAt = new Date();
-        const index = this.queue.processing.findIndex((t2) => t2.id === task.id);
+        this.rememberProcessedFile(task);
+        const index = this.queue.processing.findIndex((currentTask) => currentTask.id === task.id);
         if (index !== -1) {
           this.queue.processing.splice(index, 1);
           this.queue.completed.push(task);
+          if (this.queue.completed.length > this.recentCompletedLimit) {
+            this.queue.completed = this.queue.completed.slice(-this.recentCompletedLimit);
+          }
         }
         this.emitQueueChange();
         this.processingTasks.delete(task.pdfPath);
@@ -5914,7 +5964,7 @@ var QueueManager = class {
         task.status = "failed";
         task.error = error2.message;
         task.processedAt = new Date();
-        const index = this.queue.processing.findIndex((t2) => t2.id === task.id);
+        const index = this.queue.processing.findIndex((currentTask) => currentTask.id === task.id);
         if (index !== -1) {
           this.queue.processing.splice(index, 1);
           this.queue.failed.push(task);
@@ -5939,6 +5989,7 @@ var QueueManager = class {
         task.status = "pending";
         task.error = void 0;
         this.queue.pending.push(task);
+        this.processingTasks.add(task.pdfPath);
       }
       this.emitQueueChange();
       NotificationUtils.showInfo(t("queue_retry_enqueued", { count: failedTasks.length }));
@@ -5991,17 +6042,11 @@ var QueueManager = class {
       failed: this.queue.failed.map((task) => this.toPersistedTask(task))
     };
   }
-  /**
-   * 根据哈希查找任务
-   */
-  findTaskByHash(hash) {
-    const allTasks = [
-      ...this.queue.pending,
-      ...this.queue.processing,
-      ...this.queue.completed,
-      ...this.queue.failed
-    ];
-    return allTasks.find((task) => task.pdfHash === hash);
+  getPersistedProcessedFiles() {
+    return [...this.processedFiles];
+  }
+  findActiveTaskByHash(hash) {
+    return [...this.queue.pending, ...this.queue.processing].find((task) => task.pdfHash === hash);
   }
   handleDuplicateTask(incomingPath, existingTask) {
     return __async(this, null, function* () {
@@ -6023,12 +6068,6 @@ var QueueManager = class {
       }));
       return "reprocess";
     });
-  }
-  removeTaskById(taskId) {
-    this.queue.pending = this.queue.pending.filter((task) => task.id !== taskId);
-    this.queue.processing = this.queue.processing.filter((task) => task.id !== taskId);
-    this.queue.completed = this.queue.completed.filter((task) => task.id !== taskId);
-    this.queue.failed = this.queue.failed.filter((task) => task.id !== taskId);
   }
   /**
    * 生成唯一任务ID
@@ -6057,7 +6096,7 @@ var QueueManager = class {
     var _a, _b, _c, _d;
     this.queue.pending = ((_a = state.pending) != null ? _a : []).map((task) => this.fromPersistedTask(task));
     this.queue.processing = ((_b = state.processing) != null ? _b : []).map((task) => this.fromPersistedTask(task));
-    this.queue.completed = ((_c = state.completed) != null ? _c : []).map((task) => this.fromPersistedTask(task));
+    this.queue.completed = ((_c = state.completed) != null ? _c : []).map((task) => this.fromPersistedTask(task)).slice(-this.recentCompletedLimit);
     this.queue.failed = ((_d = state.failed) != null ? _d : []).map((task) => this.fromPersistedTask(task));
     if (this.queue.processing.length > 0) {
       const recovered = this.queue.processing.map((task) => __spreadProps(__spreadValues({}, task), {
@@ -6070,12 +6109,18 @@ var QueueManager = class {
       [...this.queue.pending, ...this.queue.processing].map((task) => task.pdfPath)
     );
   }
+  restoreProcessedFiles(records) {
+    this.processedFiles = [...records].sort((left, right) => new Date(left.processedAt).getTime() - new Date(right.processedAt).getTime()).slice(-this.processedFileLimit);
+    this.rebuildProcessedFileIndexes();
+  }
   toPersistedTask(task) {
     var _a;
     return {
       id: task.id,
       pdfPath: task.pdfPath,
       pdfHash: task.pdfHash,
+      fileSize: task.fileSize,
+      fileMtime: task.fileMtime,
       addedAt: task.addedAt.toISOString(),
       status: task.status,
       retryCount: task.retryCount,
@@ -6088,6 +6133,8 @@ var QueueManager = class {
       id: task.id,
       pdfPath: task.pdfPath,
       pdfHash: task.pdfHash,
+      fileSize: task.fileSize,
+      fileMtime: task.fileMtime,
       addedAt: new Date(task.addedAt),
       status: task.status,
       retryCount: task.retryCount,
@@ -6095,11 +6142,50 @@ var QueueManager = class {
       processedAt: task.processedAt ? new Date(task.processedAt) : void 0
     };
   }
+  rememberProcessedFile(task) {
+    var _a;
+    const processedAt = (_a = task.processedAt) == null ? void 0 : _a.toISOString();
+    if (!processedAt) {
+      return;
+    }
+    this.processedFiles.push({
+      pdfPath: task.pdfPath,
+      pdfHash: task.pdfHash,
+      fileSize: task.fileSize,
+      fileMtime: task.fileMtime,
+      processedAt
+    });
+    if (this.processedFiles.length > this.processedFileLimit) {
+      this.processedFiles = this.processedFiles.slice(-this.processedFileLimit);
+    }
+    this.rebuildProcessedFileIndexes();
+  }
+  isSameFileSnapshot(pdfFile, existingRecord) {
+    var _a, _b;
+    return !!existingRecord && existingRecord.pdfPath === pdfFile.path && typeof existingRecord.fileSize === "number" && typeof existingRecord.fileMtime === "number" && existingRecord.fileSize === ((_a = pdfFile.stat) == null ? void 0 : _a.size) && existingRecord.fileMtime === ((_b = pdfFile.stat) == null ? void 0 : _b.mtime);
+  }
+  rebuildProcessedFileIndexes() {
+    this.processedFileByPath.clear();
+    this.processedFileByHash.clear();
+    for (const record of this.processedFiles) {
+      const existingPathRecord = this.processedFileByPath.get(record.pdfPath);
+      if (!existingPathRecord || this.isRecordNewer(record, existingPathRecord)) {
+        this.processedFileByPath.set(record.pdfPath, record);
+      }
+      const existingHashRecord = this.processedFileByHash.get(record.pdfHash);
+      if (!existingHashRecord || this.isRecordNewer(record, existingHashRecord)) {
+        this.processedFileByHash.set(record.pdfHash, record);
+      }
+    }
+  }
+  isRecordNewer(candidate, current) {
+    return new Date(candidate.processedAt).getTime() >= new Date(current.processedAt).getTime();
+  }
 };
 
 // src/core/processor.ts
 var CoreProcessor = class {
-  constructor(app, settings, taskHandler, onQueueChanged, initialQueueState, onDuplicateTask) {
+  constructor(app, settings, taskHandler, onQueueChanged, initialQueueState, initialProcessedFiles, onDuplicateTask) {
     this.isInitialized = false;
     this.app = app;
     this.settings = settings;
@@ -6111,6 +6197,7 @@ var CoreProcessor = class {
         taskHandler,
         onQueueChanged,
         initialState: initialQueueState,
+        initialProcessedFiles,
         onDuplicateTask
       }
     );
@@ -6187,6 +6274,9 @@ var CoreProcessor = class {
   }
   getQueuePersistedState() {
     return this.queueManager.getPersistedState();
+  }
+  getProcessedFilePersistedState() {
+    return this.queueManager.getPersistedProcessedFiles();
   }
   /**
    * 处理单个文件
@@ -28289,10 +28379,10 @@ var NoteCreator = class {
   /**
    * 创建新的文献笔记
    */
-  createLiteratureNote(cslJson, evidence, candidate, pdfPaths) {
+  createLiteratureNote(cslJson, evidence, candidate, pdfPaths, options) {
     return __async(this, null, function* () {
       try {
-        const referenceFolderPath = this.generateReferenceFolderPath(cslJson, evidence);
+        const referenceFolderPath = (options == null ? void 0 : options.referenceFolderPath) || this.generateReferenceFolderPath(cslJson, evidence);
         yield this.vaultUtils.ensureDirectoryExists(referenceFolderPath.replace(/\/$/, ""));
         const noteFilename = this.generateNoteFilename(cslJson, evidence);
         const notePath = `${referenceFolderPath}${noteFilename}`;
@@ -28331,6 +28421,22 @@ ${noteContent}`;
     );
     const baseDir = this.settings.referencesDir.endsWith("/") ? this.settings.referencesDir : `${this.settings.referencesDir}/`;
     return `${baseDir}${folderName}/`;
+  }
+  ensureUniqueReferenceFolderPath(referenceFolderPath) {
+    return __async(this, null, function* () {
+      const normalized = referenceFolderPath.endsWith("/") ? referenceFolderPath : `${referenceFolderPath}/`;
+      const base = normalized.replace(/\/$/, "");
+      if (!(yield this.vaultUtils.fileExists(base))) {
+        return normalized;
+      }
+      for (let index = 1; index <= 99; index++) {
+        const candidate = `${base} (${index})`;
+        if (!(yield this.vaultUtils.fileExists(candidate))) {
+          return `${candidate}/`;
+        }
+      }
+      return normalized;
+    });
   }
   /**
    * 生成笔记正文内容
@@ -28457,6 +28563,26 @@ ${updatedBody}` : updatedBody;
         console.warn("\u67E5\u627E\u73B0\u6709\u6587\u732E\u5931\u8D25:", error2);
         return null;
       }
+    });
+  }
+  getManagedPdfPaths(notePath) {
+    return __async(this, null, function* () {
+      const file = this.app.vault.getAbstractFileByPath(notePath);
+      if (!file) {
+        return [];
+      }
+      const content = yield this.app.vault.read(file);
+      const managedBlockMatch = content.match(
+        new RegExp(`${this.escapeRegExp(AUTO_BLOCK_START)}([\\s\\S]*?)${this.escapeRegExp(AUTO_BLOCK_END)}`)
+      );
+      if (!(managedBlockMatch == null ? void 0 : managedBlockMatch[1])) {
+        return [];
+      }
+      return Array.from(
+        new Set(
+          Array.from(managedBlockMatch[1].matchAll(/\[\[([^\]]+?\.pdf)\]\]/gi)).map((match) => match[1].trim()).filter(Boolean)
+        )
+      );
     });
   }
   /**
@@ -28808,9 +28934,61 @@ var CandidateSelectionModal = class extends import_obsidian6.Modal {
   }
 };
 
-// src/ui/task-panel.ts
+// src/ui/reference-conflict-modal.ts
 var import_obsidian7 = require("obsidian");
-var TaskStatusModal = class extends import_obsidian7.Modal {
+var ReferenceConflictModal = class extends import_obsidian7.Modal {
+  constructor(app, existingPath, candidate, incomingPdfPaths, language = "zh") {
+    super(app);
+    this.onResolveCallback = null;
+    this.resolved = false;
+    this.existingPath = existingPath;
+    this.candidate = candidate;
+    this.incomingPdfPaths = incomingPdfPaths;
+    this.language = language;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.addClass("reference-conflict-modal");
+    contentEl.createEl("h2", { text: tForLanguage(this.language, "reference_conflict_title") });
+    contentEl.createEl("p", { text: tForLanguage(this.language, "reference_conflict_desc") });
+    const summary = contentEl.createDiv("reference-conflict-summary");
+    summary.createEl("p", {
+      text: tForLanguage(this.language, "reference_conflict_existing_note", { value: this.existingPath })
+    });
+    summary.createEl("p", {
+      text: tForLanguage(this.language, "reference_conflict_incoming_files", { value: this.incomingPdfPaths.join(", ") || "-" })
+    });
+    summary.createEl("p", {
+      text: tForLanguage(this.language, "reference_conflict_candidate_title", {
+        value: this.candidate.cslJson.title || tForLanguage(this.language, "candidate_untitled")
+      })
+    });
+    const buttonContainer = contentEl.createDiv("modal-button-container");
+    new import_obsidian7.Setting(buttonContainer).addButton((button) => button.setButtonText(tForLanguage(this.language, "reference_conflict_merge_keep")).setCta().onClick(() => this.resolve("merge_keep_new_pdf"))).addButton((button) => button.setButtonText(tForLanguage(this.language, "reference_conflict_merge_delete")).onClick(() => this.resolve("merge_delete_new_pdf"))).addButton((button) => button.setButtonText(tForLanguage(this.language, "reference_conflict_create_separate")).onClick(() => this.resolve("create_separate"))).addButton((button) => button.setButtonText(tForLanguage(this.language, "reference_conflict_cancel")).onClick(() => this.resolve("cancel")));
+  }
+  onClose() {
+    const { contentEl } = this;
+    contentEl.empty();
+    if (!this.resolved && this.onResolveCallback) {
+      this.onResolveCallback("cancel");
+    }
+  }
+  onResolve(callback) {
+    this.onResolveCallback = callback;
+  }
+  resolve(resolution) {
+    this.resolved = true;
+    if (this.onResolveCallback) {
+      this.onResolveCallback(resolution);
+    }
+    this.close();
+  }
+};
+
+// src/ui/task-panel.ts
+var import_obsidian8 = require("obsidian");
+var TaskStatusModal = class extends import_obsidian8.Modal {
   constructor(app, getQueue) {
     super(app);
     this.refreshInterval = null;
@@ -28824,7 +29002,7 @@ var TaskStatusModal = class extends import_obsidian7.Modal {
     this.renderStatusOverview(contentEl);
     this.renderQueueDetails(contentEl);
     const buttonContainer = contentEl.createDiv("modal-button-container");
-    new import_obsidian7.Setting(buttonContainer).addButton((btn) => btn.setButtonText(t("task_panel_refresh")).onClick(() => this.refresh())).addButton((btn) => btn.setButtonText(t("task_panel_close")).onClick(() => this.close()));
+    new import_obsidian8.Setting(buttonContainer).addButton((btn) => btn.setButtonText(t("task_panel_refresh")).onClick(() => this.refresh())).addButton((btn) => btn.setButtonText(t("task_panel_close")).onClick(() => this.close()));
     this.startAutoRefresh();
   }
   onClose() {
@@ -28914,7 +29092,7 @@ var TaskStatusModal = class extends import_obsidian7.Modal {
     this.renderStatusOverview(contentEl);
     this.renderQueueDetails(contentEl);
     const buttonContainer = contentEl.createDiv("modal-button-container");
-    new import_obsidian7.Setting(buttonContainer).addButton((btn) => btn.setButtonText(t("task_panel_refresh")).onClick(() => this.refresh())).addButton((btn) => btn.setButtonText(t("task_panel_close")).onClick(() => this.close()));
+    new import_obsidian8.Setting(buttonContainer).addButton((btn) => btn.setButtonText(t("task_panel_refresh")).onClick(() => this.refresh())).addButton((btn) => btn.setButtonText(t("task_panel_close")).onClick(() => this.close()));
   }
   /**
    * 开始自动刷新
@@ -28938,7 +29116,7 @@ var TaskStatusModal = class extends import_obsidian7.Modal {
 };
 
 // src/ui/litinfo-renderer.ts
-var import_obsidian8 = require("obsidian");
+var import_obsidian9 = require("obsidian");
 var _LitInfoRenderer = class {
   static initialize(app) {
     this.app = app;
@@ -29136,7 +29314,7 @@ var _LitInfoRenderer = class {
     if (!sourcePath)
       return null;
     const file = this.app.vault.getAbstractFileByPath(sourcePath);
-    if (!(file instanceof import_obsidian8.TFile))
+    if (!(file instanceof import_obsidian9.TFile))
       return null;
     const metadataCache = this.app.metadataCache;
     const cache = (_a = metadataCache == null ? void 0 : metadataCache.getFileCache) == null ? void 0 : _a.call(metadataCache, file);
@@ -29201,11 +29379,12 @@ var LitInfoRenderer = _LitInfoRenderer;
 LitInfoRenderer.app = null;
 
 // src/main.ts
-var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
+var PdfMetadataPlugin = class extends import_obsidian10.Plugin {
   constructor() {
     super(...arguments);
     this.settings = DEFAULT_SETTINGS;
     this.queueState = void 0;
+    this.processedFilesState = void 0;
     this.coreProcessor = null;
     this.cnkiFetcher = null;
     this.crossrefFetcher = null;
@@ -29237,7 +29416,7 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
       });
       this.addCommands();
       this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
-        if (!(file instanceof import_obsidian9.TFile) || file.extension.toLowerCase() !== "pdf") {
+        if (!(file instanceof import_obsidian10.TFile) || file.extension.toLowerCase() !== "pdf") {
           return;
         }
         menu.addItem((item) => {
@@ -29285,7 +29464,8 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
             this.queueState = state;
             void this.persistPluginData();
           },
-          this.queueState
+          this.queueState,
+          this.processedFilesState
         );
         this.cnkiFetcher = this.createCnkiFetcher();
         this.crossrefFetcher = new CrossrefFetcher();
@@ -29381,7 +29561,7 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
           throw new Error("\u63D2\u4EF6\u7EC4\u4EF6\u672A\u521D\u59CB\u5316");
         }
         const file = this.app.vault.getAbstractFileByPath(filePath);
-        if (!file || !(file instanceof import_obsidian9.TFile)) {
+        if (!file || !(file instanceof import_obsidian10.TFile)) {
           throw new Error("\u6587\u4EF6\u4E0D\u5B58\u5728\u6216\u65E0\u6548");
         }
         if (!FileUtils.isSupportedFile(file.name)) {
@@ -29477,29 +29657,77 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
         if (!this.noteCreator)
           return;
         const existingPath = yield this.noteCreator.findExistingReference(candidate.cslJson);
-        const targetBundleDir = existingPath ? this.normalizeDirPath(this.getParentPath(existingPath)) : this.noteCreator.generateReferenceFolderPath(candidate.cslJson, evidence);
-        const finalPdfPaths = yield this.organizePdfFiles(candidate.cslJson, pdfPaths, targetBundleDir);
         if (existingPath) {
+          const existingPdfPaths = yield this.noteCreator.getManagedPdfPaths(existingPath);
+          const resolution = yield this.resolveReferenceConflict(existingPath, candidate, pdfPaths);
+          if (resolution === "cancel") {
+            NotificationUtils.showInfo(t("info_reference_conflict_cancelled"));
+            return;
+          }
+          if (resolution === "create_separate") {
+            const baseBundleDir = this.noteCreator.generateReferenceFolderPath(candidate.cslJson, evidence);
+            const uniqueBundleDir = yield this.noteCreator.ensureUniqueReferenceFolderPath(baseBundleDir);
+            const finalPdfPaths2 = yield this.organizePdfFiles(candidate.cslJson, pdfPaths, uniqueBundleDir);
+            const notePath2 = yield this.noteCreator.createLiteratureNote(
+              candidate.cslJson,
+              evidence,
+              candidate,
+              finalPdfPaths2,
+              { referenceFolderPath: uniqueBundleDir }
+            );
+            NotificationUtils.showSuccess(t("success_reference_created", { path: notePath2 }));
+            return;
+          }
+          const mergedPdfPaths = resolution === "merge_keep_new_pdf" ? yield this.mergeIncomingPdfIntoReference(candidate.cslJson, pdfPaths, existingPath, existingPdfPaths) : yield this.keepExistingPdfOnly(pdfPaths, existingPdfPaths);
           yield this.noteCreator.updateLiteratureNote(
             existingPath,
             candidate.cslJson,
             evidence,
             candidate,
-            finalPdfPaths
+            mergedPdfPaths
           );
           NotificationUtils.showSuccess(t("success_reference_updated", { path: existingPath }));
-        } else {
-          const notePath = yield this.noteCreator.createLiteratureNote(
-            candidate.cslJson,
-            evidence,
-            candidate,
-            finalPdfPaths
-          );
-          NotificationUtils.showSuccess(t("success_reference_created", { path: notePath }));
+          return;
         }
+        const targetBundleDir = this.noteCreator.generateReferenceFolderPath(candidate.cslJson, evidence);
+        const finalPdfPaths = yield this.organizePdfFiles(candidate.cslJson, pdfPaths, targetBundleDir);
+        const notePath = yield this.noteCreator.createLiteratureNote(
+          candidate.cslJson,
+          evidence,
+          candidate,
+          finalPdfPaths
+        );
+        NotificationUtils.showSuccess(t("success_reference_created", { path: notePath }));
       } catch (error2) {
         console.error("\u521B\u5EFA/\u66F4\u65B0\u7B14\u8BB0\u5931\u8D25:", error2);
         throw error2;
+      }
+    });
+  }
+  mergeIncomingPdfIntoReference(cslJson, incomingPdfPaths, existingPath, existingPdfPaths) {
+    return __async(this, null, function* () {
+      const targetBundleDir = this.normalizeDirPath(this.getParentPath(existingPath));
+      const organizedIncomingPdfPaths = yield this.organizePdfFiles(cslJson, incomingPdfPaths, targetBundleDir);
+      return Array.from(/* @__PURE__ */ new Set([...existingPdfPaths, ...organizedIncomingPdfPaths]));
+    });
+  }
+  keepExistingPdfOnly(incomingPdfPaths, existingPdfPaths) {
+    return __async(this, null, function* () {
+      yield this.removePdfFiles(incomingPdfPaths, existingPdfPaths);
+      return [...existingPdfPaths];
+    });
+  }
+  removePdfFiles(_0) {
+    return __async(this, arguments, function* (pdfPaths, protectedPaths = []) {
+      const protectedPathSet = new Set(protectedPaths);
+      for (const path of pdfPaths) {
+        if (!path || protectedPathSet.has(path)) {
+          continue;
+        }
+        const file = this.app.vault.getAbstractFileByPath(path);
+        if (file instanceof import_obsidian10.TFile) {
+          yield this.app.vault.delete(file);
+        }
       }
     });
   }
@@ -29513,7 +29741,7 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
         let path = rawPath;
         try {
           const abstractFile = this.app.vault.getAbstractFileByPath(path);
-          if (!(abstractFile instanceof import_obsidian9.TFile)) {
+          if (!(abstractFile instanceof import_obsidian10.TFile)) {
             organizedPaths.push(path);
             continue;
           }
@@ -29536,7 +29764,7 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
             const uniqueTargetPath = yield this.ensureUniqueFilePath(targetPath, workingFile.path);
             yield this.app.vault.rename(workingFile, uniqueTargetPath);
             const moved = this.app.vault.getAbstractFileByPath(uniqueTargetPath);
-            if (moved instanceof import_obsidian9.TFile) {
+            if (moved instanceof import_obsidian10.TFile) {
               workingFile = moved;
             } else {
               path = uniqueTargetPath;
@@ -29635,6 +29863,21 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
     });
     modal.open();
   }
+  resolveReferenceConflict(existingPath, candidate, pdfPaths) {
+    return __async(this, null, function* () {
+      return new Promise((resolve) => {
+        const modal = new ReferenceConflictModal(
+          this.app,
+          existingPath,
+          candidate,
+          pdfPaths,
+          this.settings.uiLanguage
+        );
+        modal.onResolve((decision) => resolve(decision));
+        modal.open();
+      });
+    });
+  }
   confirmWithDialog(message, defaultValue) {
     return __async(this, null, function* () {
       const dialogFn = typeof globalThis.confirm === "function" ? globalThis.confirm.bind(globalThis) : null;
@@ -29667,16 +29910,18 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
       if (!data) {
         this.settings = __spreadValues({}, DEFAULT_SETTINGS);
         this.queueState = void 0;
+        this.processedFilesState = void 0;
         setUiLanguage(this.settings.uiLanguage);
         return;
       }
       const maybePersistedData = data;
-      if (maybePersistedData.settings || maybePersistedData.queueState) {
+      if (maybePersistedData.settings || maybePersistedData.queueState || maybePersistedData.processedFiles) {
         const rawSettings = maybePersistedData.settings || {};
         this.settings = Object.assign({}, DEFAULT_SETTINGS, rawSettings);
         this.migrateWatchDirsToWholeVaultIfNeeded();
         this.migrateCNKICredentials(rawSettings);
         this.queueState = maybePersistedData.queueState;
+        this.processedFilesState = maybePersistedData.processedFiles || this.migrateProcessedFilesFromLegacyQueue(maybePersistedData.queueState);
         setUiLanguage(this.settings.uiLanguage);
         return;
       }
@@ -29685,6 +29930,7 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
       this.migrateWatchDirsToWholeVaultIfNeeded();
       this.migrateCNKICredentials(rawLegacySettings);
       this.queueState = void 0;
+      this.processedFilesState = void 0;
       setUiLanguage(this.settings.uiLanguage);
     });
   }
@@ -29743,6 +29989,19 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
     }
     return "";
   }
+  migrateProcessedFilesFromLegacyQueue(queueState) {
+    const completed = (queueState == null ? void 0 : queueState.completed) || [];
+    if (completed.length === 0) {
+      return void 0;
+    }
+    return completed.filter((task) => !!task.pdfHash).map((task) => ({
+      pdfPath: task.pdfPath,
+      pdfHash: task.pdfHash,
+      fileSize: task.fileSize,
+      fileMtime: task.fileMtime,
+      processedAt: task.processedAt || task.addedAt
+    }));
+  }
   /**
    * 保存设置
    */
@@ -29790,10 +30049,12 @@ var PdfMetadataPlugin = class extends import_obsidian9.Plugin {
     return __async(this, null, function* () {
       if (this.coreProcessor) {
         this.queueState = this.coreProcessor.getQueuePersistedState();
+        this.processedFilesState = this.coreProcessor.getProcessedFilePersistedState();
       }
       const payload = {
         settings: this.settings,
-        queueState: this.queueState
+        queueState: this.queueState,
+        processedFiles: this.processedFilesState
       };
       yield this.saveData(payload);
     });
